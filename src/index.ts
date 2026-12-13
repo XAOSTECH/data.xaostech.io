@@ -325,7 +325,7 @@ app.post('/api/access-request', async (c) => {
 
 app.post('/api/delete-account', async (c) => {
   try {
-    const { userId, reason } = await c.req.json();
+    const { userId } = await c.req.json();
     const userIdFromAuth = c.req.header('X-User-ID');
 
     if (userIdFromAuth !== userId) {
