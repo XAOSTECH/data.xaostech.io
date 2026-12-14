@@ -35,8 +35,7 @@ import { getSecurityHeaders } from '../shared/types/security';
 const app = new Hono<{ Bindings: Env }>();
 
 // Global security headers middleware
-// For binary responses (R2 streams), we add headers directly instead of re-wrapping
-// the Response, which can cause stream consumption issues
+// For binary responses (R2 streams), we add headers directly instead of re-wrapping the Response, which can cause stream consumption issues
 app.use('*', async (c, next) => {
   await next();
 
@@ -50,8 +49,7 @@ app.use('*', async (c, next) => {
     contentType.startsWith('video/') ||
     contentType.startsWith('application/octet-stream');
 
-  // For binary responses, add security headers to existing response
-  // without re-wrapping (avoids stream consumption issues)
+  // For binary responses, add security headers to existing response without re-wrapping (avoids stream consumption issues)
   const secHeaders = getSecurityHeaders();
   if (isBinary) {
     for (const k of Object.keys(secHeaders)) {
