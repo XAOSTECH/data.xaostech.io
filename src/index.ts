@@ -941,15 +941,65 @@ app.get('/blog/authors/:username', async (c) => {
       return c.json({ error: 'Author not found' }, 404);
     }
 
-    const { results } = await blogDb.prepare(`
-      SELECT id, slug, title, excerpt, author_id, created_at, published_at, status
-      FROM posts
-      WHERE author_id = ? AND status = 'published'
-      ORDER BY published_at DESC
-      LIMIT 100
-    `).bind(user.id).all();
+    const profile = await accountDb.prepare(`
+      SELECT display_name, bio, location, website, occupation
+      FROM user_profiles
+      WHERE user_id = ?
+    `).bind(user.id).first().catch(() => null);
 
-    return c.json({ user, posts: results || [] });
+    let privacy: any = null;
+    try {
+      privacy = await accountDb.prepare(`
+        SELECT blog_profile_visibility, blog_show_email, blog_show_posts, blog_show_location
+        FROM profile_privacy
+        WHERE user_id = ?
+      `).bind(user.id).first();
+    } catch {
+      privacy = null;
+    }
+
+    const visibility = privacy?.blog_profile_visibility || 'public';
+    if (visibility !== 'public') {
+      return c.json({ error: 'Author profile is private' }, 404);
+    }
+
+    const showPosts = privacy?.blog_show_posts === null || privacy?.blog_show_posts === undefined
+      ? true
+      : !!privacy.blog_show_posts;
+    const showLocation = !!privacy?.blog_show_location;
+    const showEmail = !!privacy?.blog_show_email;
+
+    let posts: any[] = [];
+    if (showPosts) {
+      const postResult = await blogDb.prepare(`
+        SELECT id, slug, title, excerpt, author_id, created_at, published_at, status
+        FROM posts
+        WHERE author_id = ? AND status = 'published'
+        ORDER BY published_at DESC
+        LIMIT 100
+      `).bind(user.id).all();
+      posts = postResult.results || [];
+    }
+
+    const publicUser: Record<string, unknown> = {
+      id: user.id,
+      username: user.username,
+      avatar_url: user.avatar_url,
+      role: user.role,
+      created_at: user.created_at,
+      display_name: profile?.display_name || user.username,
+      bio: profile?.bio || null,
+      website: profile?.website || null,
+      occupation: profile?.occupation || null,
+    };
+    if (showLocation) publicUser.location = profile?.location || null;
+    if (showEmail) publicUser.email = (await accountDb.prepare(`
+      SELECT email
+      FROM users
+      WHERE id = ?
+    `).bind(user.id).first())?.email || null;
+
+    return c.json({ user: publicUser, posts });
   } catch (err: any) {
     console.error('Blog author profile error:', err);
     return c.json({ error: 'Failed to fetch author' }, 500);
@@ -1664,14 +1714,97 @@ app.get('/account/profile/settings', async (c) => {
   if (!userId) return c.json({ error: 'user_id required' }, 400);
   try {
     const row = await db!.prepare(
-      `SELECT user_id, display_name, bio, location, website, occupation, company, birthday,
-              theme, cover_image_url, profile_music_url, last_active_at
-       FROM user_profiles WHERE user_id = ?`
+      `SELECT up.user_id, up.display_name, up.bio, up.location, up.website, up.occupation, up.company, up.birthday,
+              up.theme, up.cover_image_url, up.profile_music_url, up.last_active_at,
+              pp.blog_profile_visibility, pp.blog_show_email, pp.blog_show_posts, pp.blog_show_location
+       FROM user_profiles up
+       LEFT JOIN profile_privacy pp ON pp.user_id = up.user_id
+       WHERE up.user_id = ?`
     ).bind(userId).first();
     return c.json({ settings: row || null });
   } catch (err: any) {
     console.error('profile settings error:', err);
     return c.json({ settings: null, error: err.message }, 500);
+  }
+});
+
+app.get('/account/profile/privacy', async (c) => {
+  const { db, error } = ensureAccountDb(c);
+  if (error) return error;
+  const userId = c.req.query('user_id');
+  if (!userId) return c.json({ error: 'user_id required' }, 400);
+
+  try {
+    const row = await db!.prepare(`
+      SELECT blog_profile_visibility, blog_show_email, blog_show_posts, blog_show_location
+      FROM profile_privacy
+      WHERE user_id = ?
+    `).bind(userId).first();
+
+    return c.json({
+      settings: row || {
+        blog_profile_visibility: 'public',
+        blog_show_email: 0,
+        blog_show_posts: 1,
+        blog_show_location: 0,
+      },
+    });
+  } catch (err: any) {
+    console.error('profile privacy get error:', err);
+    return c.json({ settings: null, error: err.message }, 500);
+  }
+});
+
+app.patch('/account/profile/privacy', async (c) => {
+  const { db, error } = ensureAccountDb(c);
+  if (error) return error;
+  const userId = c.req.query('user_id');
+  if (!userId) return c.json({ error: 'user_id required' }, 400);
+
+  const body = await c.req.json().catch(() => ({}));
+  const allowed = new Map<string, unknown>([
+    ['default_visibility', body.profile_visibility],
+    ['blog_profile_visibility', body.blog_profile_visibility],
+    ['blog_show_email', body.blog_show_email],
+    ['blog_show_posts', body.blog_show_posts],
+    ['blog_show_location', body.blog_show_location],
+  ]);
+
+  const visibility = allowed.get('blog_profile_visibility');
+  if (visibility !== undefined && !['public', 'friends', 'private'].includes(String(visibility))) {
+    return c.json({ error: 'Invalid blog profile visibility' }, 400);
+  }
+
+  const values: unknown[] = [];
+  const setters: string[] = [];
+  for (const [field, value] of allowed) {
+    if (value === undefined) continue;
+    setters.push(`${field} = ?`);
+    values.push(typeof value === 'boolean' ? (value ? 1 : 0) : value);
+  }
+
+  if (setters.length === 0) {
+    return c.json({ success: true });
+  }
+
+  try {
+    await db!.prepare(`
+      INSERT INTO profile_privacy (user_id, created_at, updated_at)
+      VALUES (?, datetime('now'), datetime('now'))
+      ON CONFLICT(user_id) DO UPDATE SET updated_at = datetime('now')
+    `).bind(userId).run();
+
+    setters.push('updated_at = datetime(\'now\')');
+    values.push(userId);
+    await db!.prepare(`
+      UPDATE profile_privacy SET ${setters.join(', ')}
+      WHERE user_id = ?
+    `).bind(...values).run();
+
+    return c.json({ success: true });
+  } catch (err: any) {
+    console.error('profile privacy update error:', err);
+    return c.json({ error: 'Failed to update privacy settings', details: err.message }, 500);
   }
 });
 
