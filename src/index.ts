@@ -920,6 +920,42 @@ app.patch('/users/:userId', async (c) => {
 // Uses BLOG_DB for posts storage
 // =============================================================================
 
+// Public author profile — account identity + published posts
+app.get('/blog/authors/:username', async (c) => {
+  const username = c.req.param('username');
+  const accountDb = c.env.ACCOUNT_DB;
+  const blogDb = c.env.BLOG_DB;
+
+  if (!accountDb || !blogDb) {
+    return c.json({ error: 'Author profile databases not configured' }, 501);
+  }
+
+  try {
+    const user = await accountDb.prepare(`
+      SELECT id, username, avatar_url, role, created_at
+      FROM users
+      WHERE username = ?
+    `).bind(username).first();
+
+    if (!user) {
+      return c.json({ error: 'Author not found' }, 404);
+    }
+
+    const { results } = await blogDb.prepare(`
+      SELECT id, slug, title, excerpt, author_id, created_at, published_at, status
+      FROM posts
+      WHERE author_id = ? AND status = 'published'
+      ORDER BY published_at DESC
+      LIMIT 100
+    `).bind(user.id).all();
+
+    return c.json({ user, posts: results || [] });
+  } catch (err: any) {
+    console.error('Blog author profile error:', err);
+    return c.json({ error: 'Failed to fetch author' }, 500);
+  }
+});
+
 // List published posts
 app.get('/blog/posts', async (c) => {
   const db = c.env.BLOG_DB;
@@ -929,15 +965,45 @@ app.get('/blog/posts', async (c) => {
   }
 
   try {
+    const limit = Math.min(parseInt(c.req.query('limit') || '100'), 100);
+    const offset = Math.max(parseInt(c.req.query('offset') || '0'), 0);
+    const countRow = await db.prepare(`
+      SELECT COUNT(*) AS total
+      FROM posts
+      WHERE status = 'published'
+    `).first();
     const { results } = await db.prepare(`
       SELECT id, slug, title, excerpt, author_id, created_at, published_at, status
       FROM posts 
       WHERE status = 'published' 
       ORDER BY published_at DESC 
-      LIMIT 100
-    `).all();
+      LIMIT ? OFFSET ?
+    `).bind(limit, offset).all();
 
-    return c.json({ posts: results });
+    const authorIds = [...new Set((results || []).map((post: any) => post.author_id).filter(Boolean))];
+    const authorMap = new Map<string, any>();
+    if (authorIds.length && c.env.ACCOUNT_DB) {
+      const placeholders = authorIds.map(() => '?').join(',');
+      const authorRows = await c.env.ACCOUNT_DB.prepare(`
+        SELECT id, username, avatar_url, role
+        FROM users
+        WHERE id IN (${placeholders})
+      `).bind(...authorIds).all();
+      for (const author of authorRows.results || []) {
+        authorMap.set(author.id as string, author);
+      }
+    }
+
+    const posts = (results || []).map((post: any) => {
+      const author = authorMap.get(post.author_id);
+      return {
+        ...post,
+        author_username: author?.username || null,
+        author_avatar: author?.avatar_url || null,
+      };
+    });
+
+    return c.json({ posts, total: countRow?.total || posts.length });
   } catch (err: any) {
     console.error('Blog posts list error:', err);
     return c.json({ error: 'Failed to fetch posts' }, 500);
@@ -971,6 +1037,36 @@ app.get('/blog/posts/:idOrSlug', async (c) => {
       return c.json({ error: 'Post not found' }, 404);
     }
 
+    let author: any = null;
+    if (c.env.ACCOUNT_DB && row.author_id) {
+      author = await c.env.ACCOUNT_DB.prepare(`
+        SELECT id, username, avatar_url, role
+        FROM users WHERE id = ?
+      `).bind(row.author_id).first();
+    }
+
+    const collaboratorsResult = await db.prepare(`
+      SELECT user_id, role
+      FROM post_collaborators
+      WHERE post_id = ?
+    `).bind(row.id).all().catch(() => ({ results: [] }));
+
+    const collaboratorIds = (collaboratorsResult.results || []).map((collaborator: any) => collaborator.user_id);
+    const collaborators: any[] = [];
+    if (collaboratorIds.length && c.env.ACCOUNT_DB) {
+      const placeholders = collaboratorIds.map(() => '?').join(',');
+      const collaboratorRows = await c.env.ACCOUNT_DB.prepare(`
+        SELECT id, username, avatar_url, role
+        FROM users
+        WHERE id IN (${placeholders})
+      `).bind(...collaboratorIds).all();
+      const collaboratorMap = new Map((collaboratorRows.results || []).map((user: any) => [user.id, user]));
+      for (const collaborator of collaboratorsResult.results || []) {
+        const user = collaboratorMap.get(collaborator.user_id);
+        if (user) collaborators.push({ ...user, collaboration_role: collaborator.role });
+      }
+    }
+
     // Fetch approved comments for the post
     const commentsResult = await db.prepare(`
       SELECT id, content, author_name, image_url, audio_url, created_at, status
@@ -978,7 +1074,16 @@ app.get('/blog/posts/:idOrSlug', async (c) => {
       ORDER BY created_at DESC
     `).bind(row.id).all();
 
-    return c.json({ post: row, comments: commentsResult.results || [] });
+    return c.json({
+      post: {
+        ...row,
+        author_username: author?.username || null,
+        author_avatar: author?.avatar_url || null,
+        author_role: author?.role || null,
+        collaborators,
+      },
+      comments: commentsResult.results || [],
+    });
   } catch (err: any) {
     console.error('Blog post fetch error:', err);
     return c.json({ error: 'Failed to fetch post' }, 500);
@@ -1040,6 +1145,54 @@ app.patch('/blog/posts/:id', async (c) => {
   }
 
   try {
+    const userId = c.req.header('X-User-Id') || '';
+    if (!userId) {
+      return c.json({ error: 'User identification required' }, 401);
+    }
+
+    const post = await db.prepare(`
+      SELECT id, author_id
+      FROM posts
+      WHERE id = ?
+    `).bind(postId).first();
+
+    if (!post) {
+      return c.json({ error: 'Post not found' }, 404);
+    }
+
+    let canEdit = post.author_id === userId;
+    if (!canEdit && c.env.ACCOUNT_DB) {
+      const accountUser = await c.env.ACCOUNT_DB.prepare(`
+        SELECT role
+        FROM users
+        WHERE id = ?
+      `).bind(userId).first();
+      canEdit = accountUser?.role === 'owner' || accountUser?.role === 'admin';
+    }
+
+    if (!canEdit) {
+      const collaborator = await db.prepare(`
+        SELECT 1
+        FROM post_collaborators
+        WHERE post_id = ? AND user_id = ?
+      `).bind(postId, userId).first().catch(() => null);
+      canEdit = !!collaborator;
+    }
+
+    if (!canEdit) {
+      return c.json({ error: 'Forbidden' }, 403);
+    }
+
+    let canManageCollaborators = post.author_id === userId;
+    if (!canManageCollaborators && c.env.ACCOUNT_DB) {
+      const accountUser = await c.env.ACCOUNT_DB.prepare(`
+        SELECT role
+        FROM users
+        WHERE id = ?
+      `).bind(userId).first();
+      canManageCollaborators = accountUser?.role === 'owner' || accountUser?.role === 'admin';
+    }
+
     const body = await c.req.json();
     const updates: string[] = [];
     const values: any[] = [];
@@ -1073,11 +1226,36 @@ app.patch('/blog/posts/:id', async (c) => {
       values.push(body.featured_image_url);
     }
 
+    if (body.collaborators !== undefined && !canManageCollaborators) {
+      return c.json({ error: 'Only the author or an administrator can manage collaborators' }, 403);
+    }
+
     updates.push('updated_at = ?');
     values.push(Math.floor(Date.now() / 1000));
 
     values.push(postId);
     await db.prepare(`UPDATE posts SET ${updates.join(', ')} WHERE id = ?`).bind(...values).run();
+
+    if (body.collaborators !== undefined && canManageCollaborators && c.env.ACCOUNT_DB) {
+      const names = Array.isArray(body.collaborators)
+        ? body.collaborators
+        : String(body.collaborators || '').split(',').map((name: string) => name.trim()).filter(Boolean);
+
+      await db.prepare('DELETE FROM post_collaborators WHERE post_id = ?').bind(postId).run().catch(() => {});
+      for (const username of names) {
+        const user = await c.env.ACCOUNT_DB.prepare(`
+          SELECT id
+          FROM users
+          WHERE username = ?
+        `).bind(username).first();
+        if (user?.id) {
+          await db.prepare(`
+            INSERT INTO post_collaborators (post_id, user_id, role)
+            VALUES (?, ?, 'editor')
+          `).bind(postId, user.id).run().catch(() => {});
+        }
+      }
+    }
 
     return c.json({ success: true });
   } catch (err: any) {
@@ -1096,6 +1274,35 @@ app.delete('/blog/posts/:id', async (c) => {
   }
 
   try {
+    const userId = c.req.header('X-User-Id') || '';
+    if (!userId) {
+      return c.json({ error: 'User identification required' }, 401);
+    }
+
+    const post = await db.prepare(`
+      SELECT author_id
+      FROM posts
+      WHERE id = ?
+    `).bind(postId).first();
+
+    if (!post) {
+      return c.json({ error: 'Post not found' }, 404);
+    }
+
+    let canDelete = post.author_id === userId;
+    if (!canDelete && c.env.ACCOUNT_DB) {
+      const accountUser = await c.env.ACCOUNT_DB.prepare(`
+        SELECT role
+        FROM users
+        WHERE id = ?
+      `).bind(userId).first();
+      canDelete = accountUser?.role === 'owner' || accountUser?.role === 'admin';
+    }
+
+    if (!canDelete) {
+      return c.json({ error: 'Only the author or an administrator can delete this post' }, 403);
+    }
+
     await db.prepare('DELETE FROM posts WHERE id = ?').bind(postId).run();
     return c.json({ success: true });
   } catch (err: any) {
