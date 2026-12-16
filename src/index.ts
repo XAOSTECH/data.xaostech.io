@@ -95,6 +95,174 @@ const clearCookieHeader = (name: string, env: Env): string => {
 
 app.get('/health', (c) => c.json({ status: 'ok', service: 'data' }));
 
+async function requireMigrationAdmin(c: any) {
+  const userId = c.req.header('X-User-Id') || '';
+  if (!userId) {
+    return c.json({ error: 'Admin user required' }, 401);
+  }
+
+  const accountDb = c.env.ACCOUNT_DB as D1Database | undefined;
+  if (!accountDb) {
+    return c.json({ error: 'ACCOUNT_DB not configured' }, 501);
+  }
+
+  const user = await accountDb.prepare(
+    'SELECT role FROM users WHERE id = ?'
+  ).bind(userId).first<{ role: string }>();
+
+  if (!user || (user.role !== 'owner' && user.role !== 'admin')) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+
+  return null;
+}
+
+app.get('/admin/migrations/status', async (c) => {
+  const denied = await requireMigrationAdmin(c);
+  if (denied) return denied;
+
+  const accountDb = c.env.ACCOUNT_DB as D1Database | undefined;
+  const blogDb = c.env.BLOG_DB as D1Database | undefined;
+  if (!accountDb || !blogDb) {
+    return c.json({ error: 'Required databases not configured' }, 501);
+  }
+
+  const privacyTable = await accountDb.prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'profile_privacy'"
+  ).first();
+  const privacyColumns = await accountDb.prepare(
+    'PRAGMA table_info(profile_privacy)'
+  ).all<any>();
+  const privacyNames = new Set((privacyColumns.results || []).map((column: any) => column.name));
+
+  const postCollaboratorsTable = await blogDb.prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'post_collaborators'"
+  ).first();
+  const postCollaboratorsIndex = await blogDb.prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_post_collaborators_user_id'"
+  ).first();
+
+  return c.json({
+    account_author_profile_privacy: {
+      table: !!privacyTable,
+      blog_profile_visibility: privacyNames.has('blog_profile_visibility'),
+      blog_show_email: privacyNames.has('blog_show_email'),
+      blog_show_posts: privacyNames.has('blog_show_posts'),
+      blog_show_location: privacyNames.has('blog_show_location'),
+    },
+    blog_post_collaborators: {
+      table: !!postCollaboratorsTable,
+      index: !!postCollaboratorsIndex,
+    },
+  });
+});
+
+app.post('/admin/migrations/run', async (c) => {
+  const denied = await requireMigrationAdmin(c);
+  if (denied) return denied;
+
+  const body = await c.req.json().catch(() => ({}));
+  const task = body.task || 'all';
+  if (!['all', 'account_author_profile_privacy', 'blog_post_collaborators'].includes(task)) {
+    return c.json({ error: 'Unknown migration task' }, 400);
+  }
+
+  const accountDb = c.env.ACCOUNT_DB as D1Database | undefined;
+  const blogDb = c.env.BLOG_DB as D1Database | undefined;
+  const applied: string[] = [];
+  const alreadyApplied: string[] = [];
+  const errors: string[] = [];
+
+  if (task === 'all' || task === 'account_author_profile_privacy') {
+    if (!accountDb) {
+      errors.push('ACCOUNT_DB not configured');
+    } else {
+      try {
+        const privacyTable = await accountDb.prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'profile_privacy'"
+        ).first();
+        if (!privacyTable) {
+          throw new Error('profile_privacy table missing; apply the social profiles migration first');
+        }
+
+        const privacyColumns = await accountDb.prepare(
+          'PRAGMA table_info(profile_privacy)'
+        ).all<any>();
+        const privacyNames = new Set((privacyColumns.results || []).map((column: any) => column.name));
+        const columns = [
+          ["blog_profile_visibility", "TEXT DEFAULT 'public'"],
+          ["blog_show_email", 'INTEGER DEFAULT 0'],
+          ["blog_show_posts", 'INTEGER DEFAULT 1'],
+          ["blog_show_location", 'INTEGER DEFAULT 0'],
+        ] as const;
+
+        let changed = false;
+        for (const [name, definition] of columns) {
+          if (!privacyNames.has(name)) {
+            await accountDb.prepare(
+              `ALTER TABLE profile_privacy ADD COLUMN ${name} ${definition}`
+            ).run();
+            changed = true;
+          }
+        }
+        if (changed) applied.push('account_author_profile_privacy');
+        else alreadyApplied.push('account_author_profile_privacy');
+      } catch (err: any) {
+        errors.push(`account_author_profile_privacy: ${err.message || String(err)}`);
+      }
+    }
+  }
+
+  if (task === 'all' || task === 'blog_post_collaborators') {
+    if (!blogDb) {
+      errors.push('BLOG_DB not configured');
+    } else {
+      try {
+        const table = await blogDb.prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'post_collaborators'"
+        ).first();
+
+        let changed = false;
+        if (!table) {
+          await blogDb.prepare(`
+            CREATE TABLE post_collaborators (
+              post_id TEXT NOT NULL,
+              user_id TEXT NOT NULL,
+              role TEXT NOT NULL DEFAULT 'editor',
+              created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+              PRIMARY KEY (post_id, user_id),
+              FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE CASCADE
+            )
+          `).run();
+          changed = true;
+        }
+
+        const index = await blogDb.prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_post_collaborators_user_id'"
+        ).first();
+        if (!index) {
+          await blogDb.prepare(
+            'CREATE INDEX idx_post_collaborators_user_id ON post_collaborators(user_id)'
+          ).run();
+          changed = true;
+        }
+
+        if (changed) applied.push('blog_post_collaborators');
+        else alreadyApplied.push('blog_post_collaborators');
+      } catch (err: any) {
+        errors.push(`blog_post_collaborators: ${err.message || String(err)}`);
+      }
+    }
+  }
+
+  return c.json({
+    success: errors.length === 0,
+    applied,
+    alreadyApplied,
+    errors,
+  }, errors.length ? 500 : 200);
+});
+
 app.get('/', (c) => {
   return c.html(`
     <!DOCTYPE html>
